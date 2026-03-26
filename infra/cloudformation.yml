@@ -1,0 +1,150 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: LibreChat deployment on EC2 with Docker Compose
+
+Parameters:
+  AllowedIP:
+    Type: String
+    Default: 190.34.112.120/32
+    Description: Your public IP for SSH and HTTPS access
+
+  PartnerIP:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Partner public IP for HTTPS access (update after deploy)
+
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    Description: EC2 instance type
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 latest AMI
+
+Resources:
+
+  # Key Pair
+  LibreChatKeyPair:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: librechat-keypair
+
+  # Security Group
+  LibreChatSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: LibreChat Security Group
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedIP
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedIP
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedIP
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref PartnerIP
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref PartnerIP
+
+  # IAM Role for Bedrock access
+  LibreChatRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: librechat-ec2-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:ListFoundationModels
+                Resource: '*'
+
+  LibreChatInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref LibreChatRole
+
+  # Elastic IP
+  LibreChatEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  # EC2 Instance
+  LibreChatInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      KeyName: !Ref LibreChatKeyPair
+      IamInstanceProfile: !Ref LibreChatInstanceProfile
+      SecurityGroups:
+        - !Ref LibreChatSG
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          yum update -y
+          yum install -y docker git
+          systemctl start docker
+          systemctl enable docker
+          usermod -aG docker ec2-user
+
+          # Install Docker Compose
+          curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+          chmod +x /usr/local/bin/docker-compose
+
+          # Clone LibreChat
+          cd /home/ec2-user
+          git clone https://github.com/80Olcalvo/LibreChat-1.git librechat
+          chown -R ec2-user:ec2-user librechat
+
+          # Install Certbot for SSL
+          yum install -y python3-certbot-nginx || pip3 install certbot certbot-nginx
+
+  # Associate EIP
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref LibreChatInstance
+      EIP: !Ref LibreChatEIP
+
+Outputs:
+  ElasticIP:
+    Description: Elastic IP - use this for your DNS A record in Squarespace
+    Value: !Ref LibreChatEIP
+
+  SSHCommand:
+    Description: Command to connect via SSH
+    Value: !Sub "ssh -i librechat-keypair.pem ec2-user@${LibreChatEIP}"
+
+  KeyPairId:
+    Description: Key Pair ID - download from AWS Console > EC2 > Key Pairs
+    Value: !Ref LibreChatKeyPair
